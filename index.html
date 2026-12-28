@@ -10,12 +10,12 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="styles.css?v=20270101-peach" />
+    <link rel="stylesheet" href="styles.css?v=20270101-together" />
     <script src="https://unpkg.com/lucide@latest" defer></script>
     <script src="supabase-config.js?v=20270101" defer></script>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.112.3/dist/umd/supabase.min.js" defer></script>
-    <script src="festivals.js?v=20270101" defer></script>
-    <script src="app.js?v=20270101" defer></script>
+    <script src="festivals.js?v=20270101-together" defer></script>
+    <script src="app.js?v=20270101-together" defer></script>
   </head>
   <body>
     <div class="photo-backdrop" aria-hidden="true">
@@ -75,6 +75,10 @@
             <i data-lucide="arrow-right" aria-hidden="true"></i>
           </button>
           <div class="annual-dashboard">
+            <article class="panel countdown-panel relationship-duration" id="relationshipDuration" hidden>
+              <i data-lucide="heart-handshake" aria-hidden="true"></i>
+              <div><h3>在一起 <strong id="relationshipDays"></strong> 天</h3><p>故事始于 <time id="relationshipStart"></time></p></div>
+            </article>
             <article class="panel countdown-panel" id="festivalCountdown" hidden>
               <i data-lucide="calendar-heart" aria-hidden="true"></i>
               <div><h3 id="countdownName"></h3><p id="countdownDetail"></p><p id="countdownPersonal" hidden></p></div>
@@ -224,9 +228,9 @@
             <article class="panel settings-panel">
               <div class="panel-heading"><h3>生日与纪念日</h3></div>
               <form id="personalDatesForm" class="form-stack">
-                <label>方方生日<input type="date" name="recorderBirthday" disabled /></label>
-                <label>路路生日<input type="date" name="reviewerBirthday" disabled /></label>
-                <label>恋爱纪念日<input type="date" name="anniversary" disabled /></label>
+                <label>方方生日（月-日）<input type="text" name="recorderBirthday" maxlength="5" pattern="[0-9]{2}-[0-9]{2}" placeholder="12-10" disabled /></label>
+                <label>路路小皇帝生日（月-日）<input type="text" name="reviewerBirthday" maxlength="5" pattern="[0-9]{2}-[0-9]{2}" placeholder="07-10" disabled /></label>
+                <label>在一起的日期<input type="date" name="anniversary" disabled /></label>
                 <button class="button button-primary" type="submit" disabled>保存日期</button>
               </form>
             </article>

@@ -7,6 +7,7 @@ const LOCAL_ROLE_CACHE_KEY = "lulu-fangfang-active-local-role";
 const CLOUD_AUTH_STORAGE_KEY = "lulu-fangfang-supabase-auth";
 const DATA_VERSION = 8;
 const NEW_CYCLE_START = "2027-01-01";
+const DAY_MS = 86400000;
 const CLOUD_CONFIG = window.LULU_FANGFANG_CLOUD_CONFIG || null;
 const RECORD_STATUSES = ["未办", "进行中", "已办"];
 const previewParams = new URLSearchParams(location.search);
@@ -98,12 +99,20 @@ const dateInChina = () => {
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
 };
+function householdDates() {
+  const saved = data.settings.personalDates;
+  return Object.fromEntries(Object.entries(DEFAULT_PERSONAL_DATES).map(([key, fallback]) => {
+    const value = saved?.[key];
+    return [key, typeof value === "string" && value ? value : fallback];
+  }));
+}
+
 function upcomingFestivals(date) {
   const year = Number(date.slice(0, 4));
+  const personal = isAdmin ? householdDates() : null;
   return [
     ...FESTIVALS,
-    ...personalFestivals(isAdmin ? data.settings.personalDates : null, year),
-    ...personalFestivals(isAdmin ? data.settings.personalDates : null, year + 1),
+    ...(personal ? [...personalFestivals(personal, year), ...personalFestivals(personal, year + 1)] : []),
   ].filter((festival) => festival.date >= date).sort((first, second) => first.date.localeCompare(second.date));
 }
 
@@ -1115,9 +1124,11 @@ function renderHouseRules() {
   $("#agreementInput").value = data.settings.agreement;
   $("#newCycleAction").hidden = !isReviewer() || festivalDate < NEW_CYCLE_START || data.settings.periodStart >= NEW_CYCLE_START;
   const datesForm = $("#personalDatesForm");
+  const dates = householdDates();
   for (const key of Object.keys(PERSONAL_DATES)) {
     const input = datesForm.elements.namedItem(key);
-    input.value = isAdmin ? data.settings.personalDates?.[key] || "" : "";
+    input.value = isAdmin ? (key === "anniversary" ? dates[key] : dates[key].slice(-5)) : "";
+    input.setCustomValidity("");
     input.disabled = !isReviewer();
   }
   datesForm.querySelector("button").disabled = !isReviewer();
@@ -1130,7 +1141,20 @@ function festivalBothCheckedIn(festival) {
   return Boolean(checkins.recorder && checkins.reviewer);
 }
 
+function renderRelationshipDuration() {
+  const start = householdDates().anniversary;
+  const elapsedDays = (Date.parse(festivalDate) - Date.parse(start)) / DAY_MS;
+  const card = $("#relationshipDuration");
+  card.hidden = !isAdmin || !Number.isInteger(elapsedDays) || elapsedDays < 0;
+  if (card.hidden) return;
+  $("#relationshipDays").textContent = elapsedDays.toLocaleString("zh-CN");
+  const startLabel = $("#relationshipStart");
+  startLabel.dateTime = start;
+  startLabel.textContent = start.replace(/^([0-9]{4})-0?([0-9]+)-0?([0-9]+)$/, "$1 年 $2 月 $3 日");
+}
+
 function renderFestival() {
+  renderRelationshipDuration();
   const festivals = festivalsToday();
   const festival = activeFestival(festivals);
   const chooser = $("#festivalChooser");
@@ -1166,14 +1190,14 @@ function renderFestival() {
   const next = upcoming[0];
   $("#festivalCountdown").hidden = !next;
   if (next) {
-    const days = (Date.parse(next.date) - Date.parse(festivalDate)) / 86400000;
+    const days = (Date.parse(next.date) - Date.parse(festivalDate)) / DAY_MS;
     $("#countdownName").textContent = next.name;
     $("#countdownDetail").textContent = days ? "还有 " + days + " 天 · " + next.date : "就在今天";
   }
   const personal = upcoming.find((event) => event.id !== next?.id && !FESTIVALS.includes(event));
   $("#countdownPersonal").hidden = !personal;
   if (personal) {
-    const days = (Date.parse(personal.date) - Date.parse(festivalDate)) / 86400000;
+    const days = (Date.parse(personal.date) - Date.parse(festivalDate)) / DAY_MS;
     $("#countdownPersonal").textContent = personal.name + (days ? " · 还有 " + days + " 天" : " · 就在今天");
   }
 }
@@ -2063,10 +2087,24 @@ $("#settingsForm").addEventListener("submit", async (event) => {
   await commitDataChange("规则已保存");
 });
 
-$("#personalDatesForm").addEventListener("submit", async (event) => {
+const personalDatesForm = $("#personalDatesForm");
+personalDatesForm.addEventListener("input", (event) => {
+  if (event.target instanceof HTMLInputElement) event.target.setCustomValidity("");
+});
+personalDatesForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!requireRole("reviewer", "保存纪念日")) return;
   const values = new FormData(event.currentTarget);
+  for (const key of ["recorderBirthday", "reviewerBirthday"]) {
+    const birthday = values.get(key);
+    if (!birthday) continue;
+    const date = new Date("2000-" + birthday);
+    if (Number.isFinite(date.getTime()) && date.toISOString().slice(5, 10) === birthday) continue;
+    const input = personalDatesForm.elements.namedItem(key);
+    input.setCustomValidity("请输入有效的月日，例如 07-10。");
+    input.reportValidity();
+    return;
+  }
   data.settings.personalDates = Object.fromEntries(Object.keys(PERSONAL_DATES).map((key) => [key, values.get(key) || ""]));
   await commitDataChange("生日与纪念日已保存");
   refreshFestivalDate();

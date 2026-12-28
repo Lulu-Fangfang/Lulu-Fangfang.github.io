@@ -710,6 +710,9 @@ body.qixi-overlay-open { overflow: hidden; }
 .countdown-panel > svg { width: 24px; height: 24px; color: var(--secondary-ink); flex: none; }
 .countdown-panel h3, .countdown-panel p, .archive-panel p { margin: 0; }
 .countdown-panel h3 { font-size: 17px; }
+.relationship-duration { background: linear-gradient(110deg, var(--surface), var(--accent-soft)); }
+.relationship-duration > svg, .relationship-duration h3 strong { color: var(--accent-ink); }
+.relationship-duration h3 strong { font: 500 25px/1 "DM Mono", monospace; font-variant-numeric: tabular-nums; }
 .countdown-panel p, .archive-panel p, .cycle-action small { margin-top: 4px; color: var(--ink-soft); font-size: 12px; line-height: 1.6; }
 .archive-panel { padding: 16px 19px; }
 .archive-panel .panel-heading { margin-bottom: 5px; }

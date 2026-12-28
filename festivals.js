@@ -49,15 +49,21 @@ const FESTIVALS = [
 
 const PERSONAL_DATES = {
   recorderBirthday: "方方生日",
-  reviewerBirthday: "路路生日",
+  reviewerBirthday: "路路小皇帝生日",
   anniversary: "恋爱纪念日",
+};
+
+const DEFAULT_PERSONAL_DATES = {
+  recorderBirthday: "12-10",
+  reviewerBirthday: "07-10",
+  anniversary: "2025-07-26",
 };
 
 function personalFestivals(dates, year) {
   return Object.entries(PERSONAL_DATES).flatMap(([key, name]) => {
-    const saved = dates?.[key];
-    if (typeof saved !== "string" || !/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(saved)) return [];
-    const date = year + saved.slice(4);
+    const saved = dates[key];
+    if (typeof saved !== "string" || !/^(?:[0-9]{4}-)?[0-9]{2}-[0-9]{2}$/.test(saved)) return [];
+    const date = year + "-" + saved.slice(-5);
     const parsed = new Date(date);
     if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) return [];
     return [{
