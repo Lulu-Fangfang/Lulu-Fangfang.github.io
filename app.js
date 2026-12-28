@@ -5,11 +5,13 @@ const PASSWORD_HASH_KEYS = {
 };
 const LOCAL_ROLE_CACHE_KEY = "lulu-fangfang-active-local-role";
 const CLOUD_AUTH_STORAGE_KEY = "lulu-fangfang-supabase-auth";
-const DATA_VERSION = 7;
+const DATA_VERSION = 8;
+const NEW_CYCLE_START = "2027-01-01";
 const CLOUD_CONFIG = window.LULU_FANGFANG_CLOUD_CONFIG || null;
 const RECORD_STATUSES = ["未办", "进行中", "已办"];
-const QIXI_DATE = "2026-08-19";
-const QIXI_PREVIEW = new URLSearchParams(location.search).get("qixi-preview") === "1";
+const previewParams = new URLSearchParams(location.search);
+const festivalPreviewId = previewParams.get("festival-preview") || (previewParams.get("qixi-preview") === "1" ? "qixi-2026" : "");
+const previewFestival = FESTIVALS.find((festival) => festival.id === festivalPreviewId);
 const LEGACY_WISH_PRESET = new Map([
   ["wish-1", "她挑的一餐，我全程安排"],
   ["wish-2", "全程承担家务半天"],
@@ -38,7 +40,9 @@ const defaultData = {
   moments: [],
   tasks: [],
   issues: [],
-  qixiCheckins: {},
+  festivalCheckins: {},
+  archives: {},
+  annualPlans: [],
 };
 
 let data = loadData();
@@ -46,6 +50,19 @@ let currentRole = null;
 let isAdmin = false;
 let activeView = location.hash.replace("#", "") || "overview";
 const recordFilters = { query: "", status: "all", cycleOnly: false };
+let themePreference = "auto";
+try {
+  const savedTheme = localStorage.getItem("lulu-fangfang-theme");
+  if (["cream", "gold", "night"].includes(savedTheme)) themePreference = savedTheme;
+} catch {}
+let festivalDate = "";
+let selectedFestivalId = "";
+let festivalTapId = "";
+let festivalSaveInProgress = false;
+let newYearCelebrated = false;
+let festivalOverlayTrigger = null;
+let lightboxImages = [];
+let lightboxIndex = 0;
 let pendingMomentImages = [];
 let editingMomentImageIds = [];
 let originalMomentImageIds = [];
@@ -70,18 +87,34 @@ const today = () => {
   const date = new Date();
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 };
+const chinaDateFormat = new Intl.DateTimeFormat("en-US", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
 const dateInChina = () => {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date());
+  const parts = chinaDateFormat.formatToParts(new Date());
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
 };
-const isQixiDay = () => dateInChina() === QIXI_DATE;
-const isQixiActive = () => QIXI_PREVIEW || isQixiDay();
+function upcomingFestivals(date) {
+  const year = Number(date.slice(0, 4));
+  return [
+    ...FESTIVALS,
+    ...personalFestivals(isAdmin ? data.settings.personalDates : null, year),
+    ...personalFestivals(isAdmin ? data.settings.personalDates : null, year + 1),
+  ].filter((festival) => festival.date >= date).sort((first, second) => first.date.localeCompare(second.date));
+}
+
+function festivalsToday() {
+  if (previewFestival) return [previewFestival];
+  return upcomingFestivals(festivalDate).filter((festival) => festival.date === festivalDate);
+}
+
+function activeFestival(festivals = festivalsToday()) {
+  return festivals.find((festival) => festival.id === selectedFestivalId) || festivals[0];
+}
 const currentTime = () => {
   const date = new Date();
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
@@ -104,7 +137,7 @@ function normalizeData(saved) {
     ? saved.wishes.map((wish) => ({ ...wish, description: wish.description || "" }))
     : [];
   let wishes = savedWishes.length ? savedWishes : clone(defaultData.wishes);
-  if ((Number(saved.version) || 0) < DATA_VERSION && savedWishes.length) {
+  if ((Number(saved.version) || 0) < 7 && savedWishes.length) {
     const customWishes = savedWishes.filter((wish) => LEGACY_WISH_PRESET.get(wish.id) !== wish.title);
     const presetWishes = clone(defaultData.wishes);
     wishes = [
@@ -151,7 +184,12 @@ function normalizeData(saved) {
     moments: Array.isArray(saved.moments) ? saved.moments.map((moment) => ({ imageIds: [], reviewStatus: "待复核", reviewedAt: "", createdBy: "recorder", ...moment, time: moment.time || timeFromIso(moment.createdAt) })) : [],
     tasks: Array.isArray(saved.tasks) ? saved.tasks.map((task) => ({ createdBy: "recorder", ...task, done: Boolean(task.done), reviewed: Boolean(task.reviewed), reviewedAt: task.reviewedAt || "", createdAt: task.createdAt || `${task.date || "1970-01-01"}T00:00:00.000Z` })) : [],
     issues: Array.isArray(saved.issues) ? saved.issues.map((issue) => ({ status: "待沟通", reviewedAt: "", proposal: "", createdBy: "recorder", ...issue, time: issue.time || timeFromIso(issue.createdAt) })) : [],
-    qixiCheckins: saved.qixiCheckins && typeof saved.qixiCheckins === "object" ? saved.qixiCheckins : {},
+    festivalCheckins: {
+      ...(saved.qixiCheckins?.["2026-08-19"] ? { "qixi-2026": saved.qixiCheckins["2026-08-19"] } : {}),
+      ...saved.festivalCheckins,
+    },
+    archives: saved.archives && typeof saved.archives === "object" ? saved.archives : {},
+    annualPlans: Array.isArray(saved.annualPlans) ? saved.annualPlans : [],
   };
 }
 
@@ -274,9 +312,11 @@ function setCloudSyncState(state, detail) {
 
 function hasMeaningfulData(value) {
   if (!value) return false;
-  const populatedCollections = ["records", "redemptions", "moments", "tasks", "issues"]
+  const populatedCollections = ["records", "redemptions", "moments", "tasks", "issues", "annualPlans"]
     .some((key) => Array.isArray(value[key]) && value[key].length > 0);
   return populatedCollections
+    || Object.keys(value.festivalCheckins || {}).length > 0
+    || Object.keys(value.archives || {}).length > 0
     || JSON.stringify(value.settings || {}) !== JSON.stringify(defaultData.settings)
     || JSON.stringify(value.wishes || []) !== JSON.stringify(defaultData.wishes);
 }
@@ -425,6 +465,7 @@ async function saveCloudSnapshot(snapshot, generation) {
   if (error) {
     if (error.code === "40001" || /SYNC_CONFLICT/i.test(error.message || "")) {
       cloudSyncGeneration += 1;
+      cloudRetrySnapshot = null;
       await reloadCloudState();
       setCloudSyncState("error", "检测到其他设备先保存，已载入云端版本");
       toast("另一台设备刚刚更新了数据，已载入云端版本，请重新执行本次操作");
@@ -468,7 +509,8 @@ function subscribeToCloudState() {
       table: "house_state",
       filter: `household_id=eq.${cloudContext.householdId}`,
     }, (event) => {
-      setTimeout(() => {
+      setTimeout(async () => {
+        await cloudSaveChain;
         if (!cloudContext || Number(event.new.revision) <= cloudContext.revision) return;
         applyCloudState(event.new.payload, event.new.revision, { notify: true }).catch((error) => {
           setCloudSyncState("error", friendlyCloudError(error));
@@ -660,27 +702,29 @@ async function commitDataChange(message) {
 }
 
 function isInCycle(record) {
-  return record.date >= data.settings.periodStart && record.date <= today();
+  return record.date >= data.settings.periodStart && record.date <= festivalDate;
+}
+
+function cycleCredit(start, end) {
+  const inRange = (date) => date >= start && date <= end;
+  const cycleIssues = data.issues.filter((issue) => inRange(issue.date));
+  const cycleRedemptions = data.redemptions.filter((item) => inRange(item.redeemedAt));
+  const earned = cycleIssues.length;
+  const used = cycleRedemptions.length;
+  return { cycleIssues, cycleRedemptions, earned, used, available: Math.max(0, earned - used) };
 }
 
 function metrics() {
   const cycleRecords = data.records.filter(isInCycle);
   const completedCycleRecords = cycleRecords.filter((record) => record.status === "已办");
-  const cycleIssues = data.issues.filter(isInCycle);
-  const cycleRedemptions = data.redemptions.filter((item) => item.redeemedAt >= data.settings.periodStart && item.redeemedAt <= today());
+  const credit = cycleCredit(data.settings.periodStart, festivalDate);
+  const { available } = credit;
   const threshold = 1;
-  const earned = cycleIssues.length;
-  const used = cycleRedemptions.length;
-  const available = Math.max(0, earned - used);
   return {
     cycleRecords,
     completedCycleRecords,
-    cycleIssues,
-    cycleRedemptions,
+    ...credit,
     threshold,
-    earned,
-    used,
-    available,
     pending: data.records.filter((record) => record.status !== "已办").length,
     completed: data.redemptions.filter((item) => item.status === "已完成").length,
     registeredWishes: data.redemptions.length,
@@ -688,6 +732,68 @@ function metrics() {
     distance: available > 0 ? 0 : 1,
     progress: available > 0 ? 100 : 0,
   };
+}
+
+function applyPeriodStart(start) {
+  const previous = data.settings.periodStart;
+  if (start === NEW_CYCLE_START && previous < start && !data.archives["2026"]) {
+    const end = "2026-12-31";
+    const { earned, used, available } = cycleCredit(previous, end);
+    data.archives["2026"] = { start: previous, end, earned, used, available };
+  }
+  data.settings.periodStart = start;
+}
+
+async function startNewCycle() {
+  if (!requireRole("reviewer", "开启新周期") || festivalDate < NEW_CYCLE_START || data.settings.periodStart >= NEW_CYCLE_START) return;
+  if (!confirm("从 2027 年 1 月 1 日起重新计算心愿额度？旧余额会保存在周期存档中，所有记录和兑换流水会保留。")) return;
+  applyPeriodStart(NEW_CYCLE_START);
+  await commitDataChange("2027 新周期已开启");
+}
+
+function renderArchives() {
+  const years = Object.keys(data.archives).filter((year) => /^[0-9]{4}$/.test(year) && data.archives[year]).sort().reverse();
+  const panel = $("#archivePanel");
+  panel.hidden = !isReviewer() || !years.length;
+  if (panel.hidden) return;
+  const select = $("#archiveYearFilter");
+  const selected = select.value;
+  select.replaceChildren(...years.map((year) => new Option(year + " 年", year)));
+  if (years.includes(selected)) select.value = selected;
+  const { start, end, earned, used, available } = data.archives[select.value];
+  $("#archiveSummary").textContent = start + " 至 " + end + " · 获得 " + earned + " 份，已用 " + used + " 份，余额 " + available + " 份";
+}
+
+function renderAnnualPlans() {
+  const panel = $("#annualPlansPanel");
+  panel.hidden = !isContributor();
+  if (panel.hidden) return;
+  const list = $("#annualPlanList");
+  $("#annualPlanProgress").textContent = data.annualPlans.filter((item) => item.done).length + " / " + data.annualPlans.length + " 已完成";
+  list.replaceChildren(...data.annualPlans.map((item) => {
+    const row = document.createElement("li");
+    const label = document.createElement("label");
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = Boolean(item.done);
+    checkbox.disabled = !canManageEntry(item);
+    checkbox.dataset.planId = item.id;
+    const title = document.createElement("span");
+    title.textContent = item.title;
+    label.append(checkbox, title);
+    row.append(label);
+    if (canManageEntry(item)) {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "icon-button danger";
+      remove.dataset.action = "delete-annual-plan";
+      remove.dataset.id = item.id;
+      remove.setAttribute("aria-label", "删除这项年度计划");
+      remove.innerHTML = '<i data-lucide="trash-2" aria-hidden="true"></i>';
+      row.append(remove);
+    }
+    return row;
+  }));
 }
 
 function statusClass(status) {
@@ -781,18 +887,56 @@ function renderRecentRecords() {
   target.innerHTML = recent.map((record) => `<div class="activity-item"><div class="activity-date">${formatDate(record.date, true).replace("/", "<br />")}<small>${escapeHtml(record.time || "")}</small></div><div><strong>${escapeHtml(record.title)}</strong><small>${escapeHtml(record.details || record.notes || `${creatorName(record)}记录`)}</small></div><span class="status-label ${statusClass(record.status)}">${escapeHtml(record.status)}</span></div>`).join("");
 }
 
+function renderYearFilter(select, dates) {
+  const selected = select.value;
+  const years = [...new Set(dates.map((date) => String(date || "").slice(0, 4)).filter((year) => /^[0-9]{4}$/.test(year)))].sort().reverse();
+  select.replaceChildren(new Option("全部年份", ""), ...years.map((year) => new Option(year + " 年", year)));
+  select.value = years.includes(selected) ? selected : "";
+}
+
 function renderMoments() {
   const target = $("#momentsGrid");
-  const sorted = [...data.moments].sort((a, b) => `${b.date}T${b.time || "00:00"}-${b.id}`.localeCompare(`${a.date}T${a.time || "00:00"}-${a.id}`));
+  const yearSelect = $("#momentYearFilter");
+  renderYearFilter(yearSelect, data.moments.map((moment) => moment.date));
+  const year = yearSelect.value;
+  const month = $("#momentMonthFilter").value;
+  const sorted = data.moments.filter((moment) => (!year || moment.date?.startsWith(year)) && (!month || moment.date?.slice(5, 7) === month))
+    .sort((a, b) => `${b.date}T${b.time || "00:00"}-${b.id}`.localeCompare(`${a.date}T${a.time || "00:00"}-${a.id}`));
   if (!sorted.length) {
+    if (year || month) {
+      target.innerHTML = '<div class="empty-state module-empty"><i data-lucide="search-x"></i><strong>选定的年月没有美好记录</strong></div>';
+      return;
+    }
     target.innerHTML = `<div class="empty-state module-empty"><i data-lucide="images"></i><strong>还没有美好记录</strong><span>方方和路路都可以写下第一件值得记住的小事。</span></div>`;
     return;
   }
   target.innerHTML = sorted.map((moment) => {
     const images = (moment.imageIds || []).map((id) => imageCache.get(id)).filter(Boolean);
-    const imageMarkup = images.length ? `<div class="moment-photo-grid count-${Math.min(images.length, 4)}">${images.map((image) => `<img src="${image.dataUrl}" alt="${escapeHtml(moment.title)}的照片" loading="lazy" />`).join("")}</div>` : `<div class="moment-no-photo"><i data-lucide="sun-medium"></i><span>${formatDateTime(moment.date, moment.time, true)}</span></div>`;
+    const photoButtons = images.map((image, index) => `<button class="moment-photo-button" data-action="view-photo" data-id="${escapeHtml(moment.id)}" data-photo-index="${index}" type="button" aria-label="查看${escapeHtml(moment.title)}的第 ${index + 1} 张照片"><img src="${escapeHtml(image.dataUrl)}" alt="" loading="lazy" /></button>`);
+    const imageMarkup = images.length ? `<div class="moment-photo-grid count-${Math.min(images.length, 4)}">${photoButtons.join("")}</div>` : `<div class="moment-no-photo"><i data-lucide="sun-medium"></i><span>${formatDateTime(moment.date, moment.time, true)}</span></div>`;
     return `<article class="moment-card">${imageMarkup}<div class="moment-content"><div class="moment-meta"><span>${formatDateTime(moment.date, moment.time)} · ${creatorName(moment)}记录</span><span class="status-label ${statusClass(moment.reviewStatus)}">${escapeHtml(moment.reviewStatus || "待复核")}</span></div><h3>${escapeHtml(moment.title)}</h3>${moment.note ? `<p>${escapeHtml(moment.note)}</p>` : ""}<div class="moment-actions">${isReviewer() && moment.reviewStatus !== "已复核" ? `<button class="button button-outline" data-action="review-moment" data-id="${moment.id}" type="button"><i data-lucide="badge-check"></i>确认复核</button>` : ""}${canManageEntry(moment) ? `<div class="row-actions"><button class="icon-button" data-action="edit-moment" data-id="${moment.id}" title="编辑美好记录"><i data-lucide="pencil"></i></button><button class="icon-button danger" data-action="delete-moment" data-id="${moment.id}" title="删除美好记录"><i data-lucide="trash-2"></i></button></div>` : ""}</div></div></article>`;
   }).join("");
+}
+
+function showMomentPhoto(momentId, index) {
+  const moment = data.moments.find((item) => item.id === momentId);
+  if (!moment) return;
+  lightboxImages = moment.imageIds.map((id) => imageCache.get(id)).filter(Boolean);
+  if (!lightboxImages[index]) return;
+  $("#lightboxTitle").textContent = moment.title;
+  lightboxIndex = index;
+  changeLightboxPhoto(0);
+  $("#photoLightbox").showModal();
+}
+
+function changeLightboxPhoto(offset) {
+  if (!lightboxImages.length) return;
+  lightboxIndex = Math.max(0, Math.min(lightboxImages.length - 1, lightboxIndex + offset));
+  $("#lightboxImage").src = lightboxImages[lightboxIndex].dataUrl;
+  $("#lightboxImage").alt = $("#lightboxTitle").textContent + "的第 " + (lightboxIndex + 1) + " 张照片";
+  $("#lightboxPosition").textContent = (lightboxIndex + 1) + " / " + lightboxImages.length;
+  $('[data-action="previous-photo"]').disabled = lightboxIndex === 0;
+  $('[data-action="next-photo"]').disabled = lightboxIndex === lightboxImages.length - 1;
 }
 
 function renderTasks() {
@@ -849,15 +993,19 @@ function renderRecordRows(records) {
 
 function renderRecords() {
   const target = $("#recordsTable");
+  const yearFilter = $("#recordYearFilter");
+  renderYearFilter(yearFilter, [...data.records.map((record) => record.date), ...Object.keys(data.archives)]);
+  const year = yearFilter.value;
   const query = recordFilters.query.toLowerCase();
   const filtered = [...data.records]
+    .filter((record) => !year || record.date.startsWith(year))
     .filter((record) => !recordFilters.cycleOnly || isInCycle(record))
     .filter((record) => recordFilters.status === "all" || record.status === recordFilters.status)
     .filter((record) => !query || [record.title, record.category, record.details, record.notes, record.status, creatorName(record)].some((value) => String(value || "").toLowerCase().includes(query)))
     .sort((a, b) => `${b.date}T${b.time || "00:00"}`.localeCompare(`${a.date}T${a.time || "00:00"}`));
   $("#recordResultCount").textContent = filtered.length;
   if (!filtered.length) {
-    const hasFilters = recordFilters.query || recordFilters.status !== "all" || recordFilters.cycleOnly;
+    const hasFilters = year || recordFilters.query || recordFilters.status !== "all" || recordFilters.cycleOnly;
     target.innerHTML = `<div class="empty-state"><i data-lucide="${hasFilters ? "search-x" : "notebook-pen"}"></i><strong>${hasFilters ? "没有符合条件的事务" : "还没有事务记录"}</strong><span>${hasFilters ? "调整搜索词或筛选条件后再试。" : "任一身份登录后，都可以新增一项共同待办。"}</span></div>`;
     return;
   }
@@ -903,8 +1051,6 @@ function renderRedemptions() {
 }
 
 function renderSettings() {
-  $("#periodStartInput").value = data.settings.periodStart;
-  $("#agreementInput").value = data.settings.agreement;
   const roleName = isRecorder() ? "方方 · 共同记录" : isReviewer() ? "路路小皇帝 · 管理与复核" : "访客模式";
   $("#adminStatus").textContent = isAdmin ? `${roleName} · 已解锁` : roleName;
   $("#adminStatus").classList.toggle("is-admin", isAdmin);
@@ -964,60 +1110,115 @@ function renderSettings() {
     : cloudConfigured ? "云端私密模式" : "本地私密模式";
 }
 
-function qixiBothCheckedIn() {
-  if (QIXI_PREVIEW) return true;
-  const checkins = data.qixiCheckins?.[QIXI_DATE] || {};
+function renderHouseRules() {
+  $("#periodStartInput").value = data.settings.periodStart;
+  $("#agreementInput").value = data.settings.agreement;
+  $("#newCycleAction").hidden = !isReviewer() || festivalDate < NEW_CYCLE_START || data.settings.periodStart >= NEW_CYCLE_START;
+  const datesForm = $("#personalDatesForm");
+  for (const key of Object.keys(PERSONAL_DATES)) {
+    const input = datesForm.elements.namedItem(key);
+    input.value = isAdmin ? data.settings.personalDates?.[key] || "" : "";
+    input.disabled = !isReviewer();
+  }
+  datesForm.querySelector("button").disabled = !isReviewer();
+  $("#themePreference").value = themePreference;
+}
+
+function festivalBothCheckedIn(festival) {
+  if (festivalPreviewId === festival.id) return true;
+  const checkins = data.festivalCheckins[festival.id] || {};
   return Boolean(checkins.recorder && checkins.reviewer);
 }
 
-function renderQixi() {
-  const active = isQixiActive();
-  document.body.classList.toggle("qixi-active", active);
-  document.body.dataset.qixiDate = dateInChina();
-  document.body.dataset.qixiPreview = QIXI_PREVIEW ? "true" : "false";
-  $("#qixiMessage").hidden = !active;
-  $("#qixiSharedLetter").hidden = !(active && qixiBothCheckedIn());
-  $("#todayNote").textContent = active ? "今夕有你，朝夕都是七夕" : "今天也一起好好生活";
+function renderFestival() {
+  const festivals = festivalsToday();
+  const festival = activeFestival(festivals);
+  const chooser = $("#festivalChooser");
+  chooser.hidden = festivals.length < 2;
+  if (!chooser.hidden) {
+    chooser.replaceChildren(...festivals.map((event) => new Option(event.name, event.id)));
+    chooser.value = festival.id;
+  }
+  const active = Boolean(festival);
+  document.body.classList.toggle("festival-active", active);
+  document.body.dataset.theme = themePreference === "auto" ? festival?.theme || "cream" : themePreference;
+  document.body.dataset.festivalTheme = festival?.theme || "";
+  $("#todayLabel").textContent = festivalDate;
+  $("#festivalMessage").hidden = !active;
+  $("#festivalSharedLetter").hidden = !festival || (!isAdmin && festivalPreviewId !== festival.id) || !festivalBothCheckedIn(festival);
+  $("#todayNote").textContent = festival?.name || "今天也一起好好生活";
+  if (festival) {
+    $("#festivalMessage span").textContent = festival.message;
+    $("#festivalSharedLetter small").textContent = festival.name;
+    $("#festivalSharedLetter strong").textContent = festival.letterTitle;
+  }
   const dateLabel = $("#todayLabel");
   if (active) {
     dateLabel.setAttribute("role", "button");
     dateLabel.setAttribute("tabindex", "0");
-    dateLabel.setAttribute("aria-label", "七夕日期彩蛋");
+    dateLabel.setAttribute("aria-label", festival.name + "日期彩蛋");
   } else {
     dateLabel.removeAttribute("role");
     dateLabel.removeAttribute("tabindex");
     dateLabel.removeAttribute("aria-label");
   }
+  const upcoming = upcomingFestivals(festivalDate);
+  const next = upcoming[0];
+  $("#festivalCountdown").hidden = !next;
+  if (next) {
+    const days = (Date.parse(next.date) - Date.parse(festivalDate)) / 86400000;
+    $("#countdownName").textContent = next.name;
+    $("#countdownDetail").textContent = days ? "还有 " + days + " 天 · " + next.date : "就在今天";
+  }
+  const personal = upcoming.find((event) => event.id !== next?.id && !FESTIVALS.includes(event));
+  $("#countdownPersonal").hidden = !personal;
+  if (personal) {
+    const days = (Date.parse(personal.date) - Date.parse(festivalDate)) / 86400000;
+    $("#countdownPersonal").textContent = personal.name + (days ? " · 还有 " + days + " 天" : " · 就在今天");
+  }
 }
 
-function registerQixiCheckin(role) {
-  if (QIXI_PREVIEW || !isQixiDay() || !["recorder", "reviewer"].includes(role)) return;
-  const existing = data.qixiCheckins?.[QIXI_DATE] || {};
-  if (existing[role]) return;
-  data.qixiCheckins = {
-    ...(data.qixiCheckins || {}),
-    [QIXI_DATE]: { ...existing, [role]: new Date().toISOString() },
-  };
-  saveData().then((result) => {
-    renderQixi();
-    refreshIcons();
-    if (result === "failed") toast("七夕到访已保存在本机，云端恢复后会再次同步");
+async function registerFestivalCheckins() {
+  if (!isContributor() || previewFestival || festivalSaveInProgress) return;
+  const role = currentRole;
+  const festivals = upcomingFestivals(festivalDate).filter((festival) => festival.date === festivalDate);
+  if (!festivals.some((festival) => !data.festivalCheckins[festival.id]?.[role])) return;
+  festivalSaveInProgress = true;
+  const timestamp = new Date().toISOString();
+  const addCheckins = () => festivals.forEach(({ id }) => {
+    const existing = data.festivalCheckins[id] || {};
+    if (!existing[role]) data.festivalCheckins[id] = { ...existing, [role]: timestamp };
   });
+  try {
+    for (let attempt = 0; attempt < 2 && currentRole === role; attempt += 1) {
+      const generation = cloudSyncGeneration;
+      addCheckins();
+      const result = await saveData();
+      if (result !== "failed" || generation === cloudSyncGeneration) break;
+    }
+    renderFestival();
+    refreshIcons();
+  } finally {
+    festivalSaveInProgress = false;
+  }
 }
 
 function openQixiOverlay(id) {
-  if (!isQixiActive()) return;
+  if (!activeFestival()) return;
   const overlay = document.getElementById(id);
   if (!overlay) return;
   $$(".qixi-overlay:not([hidden])").forEach((item) => {
     if (item !== overlay) closeModal(item.id);
   });
+  if (overlay.hidden) festivalOverlayTrigger = document.activeElement;
   overlay.classList.remove("is-active");
   overlay.hidden = false;
   document.body.classList.add("qixi-overlay-open");
+  $(".app-shell").inert = true;
   void overlay.offsetWidth;
   overlay.classList.add("is-active");
   refreshIcons();
+  overlay.querySelector("[data-close-modal]").focus();
 }
 
 function populateQixiBridgeStars() {
@@ -1039,21 +1240,40 @@ function populateQixiBridgeStars() {
 }
 
 function showQixiBridge() {
+  const festival = activeFestival();
+  if (!festival) return;
+  $(".qixi-bridge-copy p").textContent = festival.name;
+  $("#festivalCelebrationTitle").textContent = festival.celebration;
+  $(".qixi-bridge-copy span").textContent = festival.subtitle;
   populateQixiBridgeStars();
   openQixiOverlay("qixiBridge");
+  if (festival.id === "new-year") showNewYearFireworks();
 }
 
 function showQixiPhotoLetter() {
+  const festival = activeFestival();
+  if (!festival) return;
+  $(".qixi-photo-letter-heading p").textContent = festival.name + "照片情书";
+  $$(".qixi-photo-letter figcaption").forEach((caption, index) => { caption.textContent = festival.photoNotes[index]; });
   openQixiOverlay("qixiPhotoLetter");
 }
 
 function showQixiTogether() {
-  if (!qixiBothCheckedIn()) return;
+  const festival = activeFestival();
+  if (!festival || (!isAdmin && festivalPreviewId !== festival.id) || !festivalBothCheckedIn(festival)) return;
+  $("#festivalLetterTitle").textContent = festival.letterTitle;
+  $("#festivalLetterText").textContent = festival.letter;
   openQixiOverlay("qixiTogether");
 }
 
 function recordQixiTap(kind) {
-  if (!isQixiActive()) return;
+  const festival = activeFestival();
+  if (!festival) return;
+  if (festivalTapId !== festival.id) {
+    festivalTapId = festival.id;
+    qixiDateTaps = [];
+    qixiBrandTaps = [];
+  }
   const now = Date.now();
   if (kind === "date") {
     qixiDateTaps = qixiDateTaps.filter((timestamp) => now - timestamp <= 5000);
@@ -1094,8 +1314,11 @@ function render() {
   renderRecords();
   renderWishes();
   renderRedemptions();
+  renderHouseRules();
   renderSettings();
-  renderQixi();
+  renderFestival();
+  renderAnnualPlans();
+  renderArchives();
   renderView();
   refreshIcons();
 }
@@ -1127,6 +1350,9 @@ function closeModal(id) {
     modal.classList.remove("is-active");
     if (modal.classList.contains("qixi-overlay") && !$(".qixi-overlay:not([hidden])")) {
       document.body.classList.remove("qixi-overlay-open");
+      $(".app-shell").inert = false;
+      festivalOverlayTrigger?.focus();
+      festivalOverlayTrigger = null;
     }
   }
 }
@@ -1219,7 +1445,8 @@ function showHeartFirework(x, y, role = currentRole) {
   burst.style.setProperty("--burst-x", `${x}px`);
   burst.style.setProperty("--burst-y", `${y}px`);
   burst.innerHTML = `<span class="heart-firework-ring"></span>${fangfang ? '<span class="heart-firework-ring heart-firework-ring-soft"></span>' : ""}`;
-  const qixi = isQixiActive();
+  const festival = activeFestival();
+  const qixi = festival?.theme === "night";
   const colors = fangfang
     ? qixi
       ? ["#f08f79", "#ffd166", "#5fbdb4", "#f8b8ad", "#fff4cf"]
@@ -1227,6 +1454,7 @@ function showHeartFirework(x, y, role = currentRole) {
     : qixi
       ? ["#ee7c68", "#f2a38f", "#ffd166", "#fff4cf", "#0f817c", "#f5c8bd"]
       : ["#ee7c68", "#f2a38f", "#d69c25", "#0f817c", "#f5c8bd"];
+  const palette = festival?.theme === "gold" ? ["#e76755", "#ffd166", "#fff4cf", "#f5a16f"] : colors;
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const particleCount = reducedMotion ? 8 : qixi ? (fangfang ? 24 : 30) : (fangfang ? 16 : 18);
   const angleOffset = Math.random() * Math.PI;
@@ -1239,7 +1467,7 @@ function showHeartFirework(x, y, role = currentRole) {
     particle.style.setProperty("--firework-x", `${Math.cos(angle) * distance}px`);
     particle.style.setProperty("--firework-y", `${Math.sin(angle) * distance}px`);
     particle.style.setProperty("--firework-size", `${11 + Math.random() * 11}px`);
-    particle.style.setProperty("--firework-color", colors[index % colors.length]);
+    particle.style.setProperty("--firework-color", palette[index % palette.length]);
     particle.style.setProperty("--firework-delay", `${Math.random() * .08}s`);
     particle.style.setProperty("--firework-rotation", `${-130 + Math.random() * 260}deg`);
     const icon = fangfang
@@ -1261,6 +1489,30 @@ function showHeartFirework(x, y, role = currentRole) {
     burst.remove();
     if (!layer.childElementCount) layer.hidden = true;
   }, 1500);
+}
+
+function showNewYearFireworks() {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  showHeartFirework(innerWidth * .27, innerHeight * .36);
+  showHeartFirework(innerWidth * .73, innerHeight * .34);
+}
+
+function refreshFestivalDate() {
+  const date = dateInChina();
+  if (date !== festivalDate) {
+    festivalDate = date;
+    renderFestival();
+    $("#newCycleAction").hidden = !isReviewer() || festivalDate < NEW_CYCLE_START || data.settings.periodStart >= NEW_CYCLE_START;
+    refreshIcons();
+  }
+  if (!newYearCelebrated && !previewFestival && date === NEW_CYCLE_START && document.visibilityState === "visible") {
+    newYearCelebrated = true;
+    if (!sessionStorage.getItem("lulu-fangfang-new-year")) {
+      showNewYearFireworks();
+      sessionStorage.setItem("lulu-fangfang-new-year", "1");
+    }
+  }
+  registerFestivalCheckins().catch(() => toast("节日到访暂时未能保存"));
 }
 
 function fallbackHash(value) {
@@ -1306,7 +1558,7 @@ function unlock(role, { restored = false } = {}) {
   closeModal("authModal");
   $("#passwordInput").value = "";
   $("#authError").hidden = true;
-  registerQixiCheckin(role);
+  registerFestivalCheckins().catch(() => toast("节日到访暂时未能保存"));
   render();
   if (!restored) {
     setView(role === "recorder" ? "daily" : "overview");
@@ -1465,7 +1717,7 @@ async function redeemWish(id) {
     return;
   }
   if (!confirm(`确定兑换“${wish.title}”吗？这会使用 1 份心愿余额。`)) return;
-  data.redemptions.push({ id: `redemption-${Date.now()}`, wishId: wish.id, wishTitle: wish.title, redeemedAt: today(), completedAt: "", status: "待完成" });
+  data.redemptions.push({ id: `redemption-${Date.now()}`, wishId: wish.id, wishTitle: wish.title, redeemedAt: dateInChina(), completedAt: "", status: "待完成" });
   await commitDataChange("心愿已登记，记得完成后确认");
 }
 
@@ -1551,6 +1803,10 @@ document.addEventListener("click", async (event) => {
   if (!actionElement) return;
   const action = actionElement.dataset.action;
   if (action === "new-moment") openMomentEditor();
+  if (action === "view-photo") showMomentPhoto(actionElement.dataset.id, Number(actionElement.dataset.photoIndex));
+  if (action === "previous-photo") changeLightboxPhoto(-1);
+  if (action === "next-photo") changeLightboxPhoto(1);
+  if (action === "close-photo") $("#photoLightbox").close();
   if (action === "edit-moment") openMomentEditor(actionElement.dataset.id);
   if (action === "review-moment") await reviewMoment(actionElement.dataset.id);
   if (action === "remove-moment-image") {
@@ -1602,16 +1858,34 @@ document.addEventListener("click", async (event) => {
     await commitDataChange("心愿已删除");
   }
   if (action === "complete-redemption") await completeRedemption(actionElement.dataset.id);
-  if (action === "delete-redemption" && requireRole("reviewer", "撤销兑换") && confirm("确定撤销这次兑换吗？对应的 1 份心愿余额会恢复。")) {
+  if (action === "delete-redemption" && requireRole("reviewer", "撤销兑换") && confirm("确定撤销这次兑换吗？")) {
+    const previousBalance = metrics().available;
     data.redemptions = data.redemptions.filter((item) => item.id !== actionElement.dataset.id);
-    await commitDataChange("兑换已撤销，余额已恢复");
+    await commitDataChange(metrics().available > previousBalance ? "兑换已撤销，恢复 1 份本周期额度" : "兑换已撤销");
   }
   if (action === "export") exportBackup();
   if (action === "export-csv") exportRecordsCsv();
   if (action === "import") importBackup();
   if (action === "migrate-cloud") await migrateLocalDataToCloud();
   if (action === "sync-cloud") await syncCloudNow();
-  if (action === "qixi-together") showQixiTogether();
+  if (action === "start-2027-cycle") await startNewCycle();
+  if (action === "archive-records" && isReviewer()) {
+    $("#recordYearFilter").value = $("#archiveYearFilter").value;
+    $("#cycleOnlyFilter").checked = recordFilters.cycleOnly = false;
+    $("#recordSearch").value = recordFilters.query = "";
+    $("#recordStatusFilter").value = recordFilters.status = "all";
+    renderRecords();
+    refreshIcons();
+    setView("records");
+  }
+  if (action === "delete-annual-plan") {
+    const plan = data.annualPlans.find((item) => item.id === actionElement.dataset.id);
+    if (!plan || !requireEntryAccess(plan, "删除") || !confirm("删除这项年度计划？")) return;
+    data.annualPlans = data.annualPlans.filter((item) => item !== plan);
+    await commitDataChange("年度计划已删除");
+  }
+  if (action === "festival-together") showQixiTogether();
+  if (action === "festival-celebrate") showQixiBridge();
   if (action === "logout") await logout();
   if (action === "reset-password" && !cloudSchemaReady && confirm("只重置当前所选身份在这个浏览器中的密码，不会删除数据。确定继续吗？")) resetLocalPassword();
   if (action === "change-password" && requireAdmin("修改密码")) {
@@ -1624,7 +1898,7 @@ $("#adminButton").addEventListener("click", () => isAdmin ? setView("settings") 
 
 $("#todayLabel").addEventListener("click", () => recordQixiTap("date"));
 $("#todayLabel").addEventListener("keydown", (event) => {
-  if (!isQixiActive() || !["Enter", " "].includes(event.key)) return;
+  if (!activeFestival() || !["Enter", " "].includes(event.key)) return;
   event.preventDefault();
   recordQixiTap("date");
 });
@@ -1784,9 +2058,69 @@ $("#wishForm").addEventListener("submit", async (event) => {
 $("#settingsForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (!requireRole("reviewer", "保存规则")) return;
-  data.settings.periodStart = $("#periodStartInput").value || today();
+  applyPeriodStart($("#periodStartInput").value || today());
   data.settings.agreement = $("#agreementInput").value.trim() || defaultData.settings.agreement;
   await commitDataChange("规则已保存");
+});
+
+$("#personalDatesForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!requireRole("reviewer", "保存纪念日")) return;
+  const values = new FormData(event.currentTarget);
+  data.settings.personalDates = Object.fromEntries(Object.keys(PERSONAL_DATES).map((key) => [key, values.get(key) || ""]));
+  await commitDataChange("生日与纪念日已保存");
+  refreshFestivalDate();
+});
+
+$("#themePreference").addEventListener("change", (event) => {
+  themePreference = event.target.value;
+  localStorage.setItem("lulu-fangfang-theme", themePreference);
+  renderFestival();
+});
+
+$("#festivalChooser").addEventListener("change", (event) => {
+  selectedFestivalId = event.target.value;
+  renderFestival();
+});
+
+$("#annualPlanForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!requireContributor("添加年度计划")) return;
+  const title = $("#annualPlanTitle").value.trim();
+  if (!title) return;
+  data.annualPlans.push({ id: crypto.randomUUID(), title, done: false, createdBy: currentRole });
+  event.currentTarget.reset();
+  await commitDataChange("已加入 2027 共同清单");
+});
+
+$("#annualPlanList").addEventListener("change", async (event) => {
+  const item = data.annualPlans.find((plan) => plan.id === event.target.dataset.planId);
+  if (!item || !requireEntryAccess(item, "更新")) return;
+  item.done = event.target.checked;
+  await commitDataChange(item.done ? "年度计划已完成" : "年度计划已恢复为待完成");
+});
+
+$("#archiveYearFilter").addEventListener("change", renderArchives);
+for (const selector of ["#momentYearFilter", "#momentMonthFilter"]) {
+  $(selector).addEventListener("change", () => {
+    renderMoments();
+    refreshIcons();
+  });
+}
+
+$("#recordYearFilter").addEventListener("change", () => {
+  renderRecords();
+  refreshIcons();
+});
+
+$("#photoLightbox").addEventListener("keydown", (event) => {
+  if (event.key === "ArrowLeft") changeLightboxPhoto(-1);
+  if (event.key === "ArrowRight") changeLightboxPhoto(1);
+});
+
+$("#photoLightbox").addEventListener("close", () => {
+  lightboxImages = [];
+  $("#lightboxImage").removeAttribute("src");
 });
 
 $("#passwordForm").addEventListener("submit", async (event) => {
@@ -1860,7 +2194,11 @@ document.addEventListener("keydown", (event) => {
 });
 
 async function initialize() {
-  $("#todayLabel").textContent = formatDate(dateInChina());
+  const monthSelect = $("#momentMonthFilter");
+  for (let month = 1; month <= 12; month += 1) monthSelect.add(new Option(month + " 月", String(month).padStart(2, "0")));
+  refreshFestivalDate();
+  window.setInterval(refreshFestivalDate, 1000);
+  document.addEventListener("visibilitychange", refreshFestivalDate);
   $("#taskDateFilter").value = today();
   await hydrateMediaCache();
   render();
@@ -1871,7 +2209,7 @@ async function initialize() {
     if (["recorder", "reviewer"].includes(cachedRole)) unlock(cachedRole, { restored: true });
   }
   render();
-  if (!isAdmin) openModal("authModal");
+  if (!isAdmin && !previewFestival) openModal("authModal");
 }
 
 initialize();

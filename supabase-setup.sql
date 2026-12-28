@@ -153,14 +153,14 @@ begin
   from public.house_state state
   where state.household_id = v_household_id;
 
-  -- Both members may record shared life. Only the reviewer may change
-  -- household rules, the wish catalog, or redemption history after bootstrap.
+  -- Only the reviewer may change rules, wishes, redemptions, or cycle archives after bootstrap.
   if v_member_role = 'recorder'
      and coalesce(v_existing_payload, '{}'::jsonb) <> '{}'::jsonb
      and (
        (p_payload -> 'settings') is distinct from (v_existing_payload -> 'settings')
        or (p_payload -> 'wishes') is distinct from (v_existing_payload -> 'wishes')
        or (p_payload -> 'redemptions') is distinct from (v_existing_payload -> 'redemptions')
+       or coalesce(p_payload -> 'archives', '{}'::jsonb) is distinct from coalesce(v_existing_payload -> 'archives', '{}'::jsonb)
      ) then
     raise exception 'REVIEWER_PERMISSION_REQUIRED' using errcode = '42501';
   end if;
